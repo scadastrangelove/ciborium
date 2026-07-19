@@ -17,6 +17,12 @@ pub enum Error<T> {
     ///
     /// Contains a description of the problem.
     Value(String),
+
+    /// The value caused serde to recurse too much while serializing
+    ///
+    /// This error prevents a stack overflow. See `Deserializer`'s analogous
+    /// `Error::RecursionLimitExceeded` (crate::de::Error).
+    RecursionLimitExceeded,
 }
 
 impl<T> From<T> for Error<T> {

@@ -12,19 +12,52 @@ use ciborium_io::Write;
 use ciborium_ll::*;
 use serde::{ser, Serialize as _};
 
-struct Serializer<W>(Encoder<W>);
+/// `Serializer<W>` holds the CBOR encoder plus a remaining recursion budget
+/// (mirrors `Deserializer::recurse` in `crate::de::mod`). Without this, a
+/// deeply-nested `Value` (or any other deeply-nested `Serialize` container)
+/// re-serialized via `into_writer` would recurse with zero depth accounting
+/// and exhaust the stack (GHSA-qxw2-g7wc-7h4j).
+struct Serializer<W>(Encoder<W>, usize);
+
+/// Default recursion limit, matching the deserializer's default
+/// (see `crate::de::from_reader`).
+const DEFAULT_RECURSION_LIMIT: usize = 256;
 
 impl<W: Write> From<W> for Serializer<W> {
     #[inline]
     fn from(writer: W) -> Self {
-        Self(writer.into())
+        Self(writer.into(), DEFAULT_RECURSION_LIMIT)
     }
 }
 
 impl<W: Write> From<Encoder<W>> for Serializer<W> {
     #[inline]
     fn from(writer: Encoder<W>) -> Self {
-        Self(writer)
+        Self(writer, DEFAULT_RECURSION_LIMIT)
+    }
+}
+
+impl<W: Write> Serializer<W>
+where
+    W::Error: core::fmt::Debug,
+{
+    /// Runs `func` with the recursion budget decremented by one, restoring
+    /// it afterwards. Returns `Error::RecursionLimitExceeded` if the budget
+    /// is already exhausted. Call this at every site where serializing a
+    /// caller-controlled value recurses back into this `Serializer`.
+    #[inline]
+    fn recurse<V, F: FnOnce(&mut Self) -> Result<V, Error<W::Error>>>(
+        &mut self,
+        func: F,
+    ) -> Result<V, Error<W::Error>> {
+        if self.1 == 0 {
+            return Err(Error::RecursionLimitExceeded);
+        }
+
+        self.1 -= 1;
+        let result = func(self);
+        self.1 += 1;
+        result
     }
 }
 
@@ -193,7 +226,14 @@ where
         _name: &'static str,
         value: &U,
     ) -> Result<(), Self::Error> {
-        value.serialize(self)
+        // Guarded: a self-referential newtype (e.g. `struct T(Option<Box<T>>)`)
+        // recurses here on every level with zero bytes of wire input consumed,
+        // exactly mirroring the `deserialize_newtype_struct` gap fixed on the
+        // decode side (GHSA-gg22-wcqw-grr3, Gap 1). In practice today's release
+        // build tail-call-optimizes this chain away, but that's an incidental
+        // codegen property, not a guarantee (a debug build overflows the stack
+        // at a shallow depth without this guard) — so it must not be relied on.
+        self.recurse(|enc| value.serialize(&mut *enc))
     }
 
     #[inline]
@@ -209,7 +249,7 @@ where
             self.serialize_str(variant)?;
         }
 
-        value.serialize(self)
+        self.recurse(|enc| value.serialize(&mut *enc))
     }
 
     #[inline]
@@ -343,7 +383,7 @@ where
         &mut self,
         value: &U,
     ) -> Result<(), Self::Error> {
-        value.serialize(&mut *self.encoder)
+        self.encoder.recurse(|enc| value.serialize(&mut *enc))
     }
 
     end!();
@@ -361,7 +401,7 @@ where
         &mut self,
         value: &U,
     ) -> Result<(), Self::Error> {
-        value.serialize(&mut *self.encoder)
+        self.encoder.recurse(|enc| value.serialize(&mut *enc))
     }
 
     end!();
@@ -379,7 +419,7 @@ where
         &mut self,
         value: &U,
     ) -> Result<(), Self::Error> {
-        value.serialize(&mut *self.encoder)
+        self.encoder.recurse(|enc| value.serialize(&mut *enc))
     }
 
     end!();
@@ -398,7 +438,7 @@ where
         value: &U,
     ) -> Result<(), Self::Error> {
         if !self.tag {
-            return value.serialize(&mut *self.encoder);
+            return self.encoder.recurse(|enc| value.serialize(&mut *enc));
         }
 
         self.tag = false;
@@ -420,7 +460,7 @@ where
 
     #[inline]
     fn serialize_key<U: ?Sized + ser::Serialize>(&mut self, key: &U) -> Result<(), Self::Error> {
-        key.serialize(&mut *self.encoder)
+        self.encoder.recurse(|enc| key.serialize(&mut *enc))
     }
 
     #[inline]
@@ -428,7 +468,7 @@ where
         &mut self,
         value: &U,
     ) -> Result<(), Self::Error> {
-        value.serialize(&mut *self.encoder)
+        self.encoder.recurse(|enc| value.serialize(&mut *enc))
     }
 
     end!();
@@ -448,8 +488,7 @@ where
         value: &U,
     ) -> Result<(), Self::Error> {
         key.serialize(&mut *self.encoder)?;
-        value.serialize(&mut *self.encoder)?;
-        Ok(())
+        self.encoder.recurse(|enc| value.serialize(&mut *enc))
     }
 
     end!();
@@ -469,7 +508,7 @@ where
         value: &U,
     ) -> Result<(), Self::Error> {
         key.serialize(&mut *self.encoder)?;
-        value.serialize(&mut *self.encoder)
+        self.encoder.recurse(|enc| value.serialize(&mut *enc))
     }
 
     end!();
@@ -488,6 +527,25 @@ where
     value.serialize(&mut encoder)
 }
 
+/// Serializes as CBOR into a type with [`impl ciborium_io::Write`](ciborium_io::Write),
+/// with a specified maximum recursion limit. Values nested beyond the specified
+/// limit (e.g. a deeply-nested `Value` built from untrusted input) will result
+/// in [`Error::RecursionLimitExceeded`] instead of exhausting the stack.
+///
+/// Set a high recursion limit at your own risk (of stack exhaustion)!
+#[inline]
+pub fn into_writer_with_recursion_limit<T: ?Sized + ser::Serialize, W: Write>(
+    value: &T,
+    writer: W,
+    recurse_limit: usize,
+) -> Result<(), Error<W::Error>>
+where
+    W::Error: core::fmt::Debug,
+{
+    let mut encoder = Serializer(writer.into(), recurse_limit);
+    value.serialize(&mut encoder)
+}
+
 #[cfg(feature = "std")]
 /// Serializes as CBOR into a new Vec<u8>
 #[inline]
@@ -496,6 +554,20 @@ pub fn into_vec<T: ?Sized + ser::Serialize>(
 ) -> Result<Vec<u8>, Error<<Vec<u8> as ciborium_io::Write>::Error>> {
     let mut vector = vec![];
     let mut encoder = Serializer::from(&mut vector);
+    value.serialize(&mut encoder)?;
+    Ok(vector)
+}
+
+#[cfg(feature = "std")]
+/// Serializes as CBOR into a new Vec<u8>, with a specified maximum recursion limit.
+/// See [`into_writer_with_recursion_limit`].
+#[inline]
+pub fn into_vec_with_recursion_limit<T: ?Sized + ser::Serialize>(
+    value: &T,
+    recurse_limit: usize,
+) -> Result<Vec<u8>, Error<<Vec<u8> as ciborium_io::Write>::Error>> {
+    let mut vector = vec![];
+    let mut encoder = Serializer((&mut vector).into(), recurse_limit);
     value.serialize(&mut encoder)?;
     Ok(vector)
 }
