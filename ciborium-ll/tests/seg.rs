@@ -50,21 +50,21 @@ fn call_with_timeout<T: Send + 'static>(
 fn pull_all_text(data: &'static [u8], buf_len: usize) -> Result<String, String> {
     let mut decoder = Decoder::from(data);
 
-    let len = match decoder.pull().map_err(|e| format!("{:?}", e))? {
+    let len = match decoder.pull().map_err(|e| format!("{e:?}"))? {
         Header::Text(len) => len,
-        h => panic!("unexpected header: {:?}", h),
+        h => panic!("unexpected header: {h:?}"),
     };
 
     let mut segments = decoder.text(len);
     let mut buffer = vec![0u8; buf_len];
     let mut out = String::new();
 
-    while let Some(mut segment) = segments.pull().map_err(|e| format!("{:?}", e))? {
+    while let Some(mut segment) = segments.pull().map_err(|e| format!("{e:?}"))? {
         loop {
             match segment.pull(&mut buffer) {
                 Ok(Some(chunk)) => out.push_str(chunk),
                 Ok(None) => break,
-                Err(e) => return Err(format!("{:?}", e)),
+                Err(e) => return Err(format!("{e:?}")),
             }
         }
     }
@@ -88,15 +88,13 @@ fn zero_length_buffer_returns_err_not_hang() {
 
     assert!(
         elapsed < Duration::from_secs(1),
-        "returned, but suspiciously slowly: {:?}",
-        elapsed
+        "returned, but suspiciously slowly: {elapsed:?}"
     );
 
     let err = result.expect_err("expected Err (no forward progress possible), got Ok");
     assert!(
         err.contains("Syntax"),
-        "expected a Syntax error from Segment::pull's guard, got {}",
-        err
+        "expected a Syntax error from Segment::pull's guard, got {err}"
     );
 }
 
@@ -109,15 +107,13 @@ fn three_byte_buffer_at_utf8_boundary_returns_err_not_hang() {
 
     assert!(
         elapsed < Duration::from_secs(1),
-        "returned, but suspiciously slowly: {:?}",
-        elapsed
+        "returned, but suspiciously slowly: {elapsed:?}"
     );
 
     let err = result.expect_err("expected Err (no forward progress possible), got Ok");
     assert!(
         err.contains("Syntax"),
-        "expected a Syntax error from Segment::pull's guard, got {}",
-        err
+        "expected a Syntax error from Segment::pull's guard, got {err}"
     );
 }
 
@@ -132,15 +128,13 @@ fn four_byte_buffer_at_utf8_boundary_control_case() {
 
     assert!(
         elapsed < Duration::from_secs(1),
-        "returned, but suspiciously slowly: {:?}",
-        elapsed
+        "returned, but suspiciously slowly: {elapsed:?}"
     );
 
     let err = result.expect_err("expected Err, got Ok");
     assert!(
         err.contains("Syntax"),
-        "expected a Syntax error (invalid UTF-8), got {}",
-        err
+        "expected a Syntax error (invalid UTF-8), got {err}"
     );
 }
 
@@ -151,7 +145,7 @@ fn four_byte_buffer_at_utf8_boundary_control_case() {
 fn small_but_sufficient_buffer_streams_multibyte_text_correctly() {
     // 'ボ' is a 3-byte UTF-8 character, so chunk boundaries are guaranteed
     // to split it for buffer sizes not divisible by 3.
-    let expected: String = std::iter::repeat('ボ').take(500).collect();
+    let expected: String = "ボ".repeat(500);
     let encoded_body = expected.as_bytes();
 
     // Build "text(len)" header + body by hand to avoid depending on the
@@ -167,8 +161,8 @@ fn small_but_sufficient_buffer_streams_multibyte_text_correctly() {
     for buf_len in [4usize, 5, 7, 8, 16, 64] {
         let data: &'static [u8] = Box::leak(data.clone().into_boxed_slice());
         let (result, _elapsed) = call_with_timeout(move || pull_all_text(data, buf_len))
-            .unwrap_or_else(|| panic!("hung with buffer len {}", buf_len));
-        let decoded = result.unwrap_or_else(|e| panic!("buffer len {} failed: {}", buf_len, e));
-        assert_eq!(decoded, expected, "mismatch with buffer len {}", buf_len);
+            .unwrap_or_else(|| panic!("hung with buffer len {buf_len}"));
+        let decoded = result.unwrap_or_else(|e| panic!("buffer len {buf_len} failed: {e}"));
+        assert_eq!(decoded, expected, "mismatch with buffer len {buf_len}");
     }
 }
