@@ -652,6 +652,14 @@ where
         seed.deserialize(&mut *self.0).map(Some)
     }
 
+    // NOTE: `self.1` is the raw, attacker-controlled CBOR-declared length,
+    // not validated against bytes actually remaining in the input. This is
+    // safe for ciborium's own callers (serde's derive-generated collection
+    // impls clamp via `size_hint::cautious()`, and `Value`'s own `Visitor`
+    // doesn't preallocate from it -- see `ciborium/src/value/de.rs`), but a
+    // hand-written `Visitor` that preallocates directly from this hint
+    // would not be protected. See the crate-level "Security Considerations"
+    // docs in `ciborium/src/lib.rs` before changing this.
     #[inline]
     fn size_hint(&self) -> Option<usize> {
         self.1
@@ -689,6 +697,8 @@ where
         seed.deserialize(&mut *self.0)
     }
 
+    // NOTE: same caveat as `Access`'s `SeqAccess::size_hint()` above -- raw,
+    // unclamped, attacker-controlled. See `ciborium/src/lib.rs`.
     #[inline]
     fn size_hint(&self) -> Option<usize> {
         self.1

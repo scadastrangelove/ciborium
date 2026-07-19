@@ -83,6 +83,62 @@
 //! be avoided because it can be fragile as it exposes invariants of your Rust
 //! code to remote actors. We might consider adding this in the future. If you
 //! are interested in this, please contact us.
+//!
+//! # Security Considerations for Custom `Visitor`s
+//!
+//! ## `size_hint()` is untrusted, attacker-controlled input
+//!
+//! When you deserialize into a type with a hand-written [`serde::de::Visitor`]
+//! (as opposed to a `#[derive(Deserialize)]` type, or [`Value`]), the
+//! `size_hint()` exposed by the [`SeqAccess`](serde::de::SeqAccess) /
+//! [`MapAccess`](serde::de::MapAccess) you receive is decoded directly from
+//! the CBOR array/map header's declared length. Ciborium does **not** clamp
+//! this value against how many bytes are actually left in the input: a
+//! 9-byte CBOR array header can legally declare a length of
+//! `0xFFFF_FFFF_FFFF_FFFF`, regardless of whether that many elements follow.
+//!
+//! This is not a problem for ciborium's own consumers of this API: serde's
+//! stock `Vec<T>`/collection `Deserialize` impls (used by `#[derive]`) route
+//! preallocation through `serde::__private::size_hint::cautious()`, which
+//! caps preallocation to roughly 1 MiB regardless of the hint, and
+//! [`Value`]'s own [`Visitor`](serde::de::Visitor) either does not
+//! preallocate from the hint at all (`Value::Array`) or discards hints above
+//! 1023 (`Value::Map`) -- see `ciborium/src/value/de.rs`.
+//!
+//! **If you write your own `Visitor`,** do not do this:
+//!
+//! ```ignore
+//! fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+//!     // DO NOT: seq.size_hint() is attacker-controlled and unbounded.
+//!     let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+//!     // ...
+//! }
+//! ```
+//!
+//! Instead, either ignore the hint, or clamp it the same way serde's own
+//! collection impls do (a fixed byte budget divided by your element size),
+//! before using it for preallocation.
+//!
+//! ## Tag vs. array/map recursion has a debug-build-only stack-depth asymmetry
+//!
+//! Ciborium's recursion limit (see
+//! [`from_reader_with_recursion_limit`](crate::de::from_reader_with_recursion_limit)) caps
+//! the number of nested `Array`/`Map`/`Tag` headers by counting recursion
+//! *steps*, not by bounding native stack *bytes*. Decoding a CBOR tag goes
+//! through more layers of generic trait dispatch (`TagAccess`, implementing
+//! `Deserializer`/`EnumAccess`/`VariantAccess`/`SeqAccess` all at once) than
+//! decoding an array/map does (`Access`), so at the same nesting depth a
+//! chain of nested tags costs somewhat more native stack per level than a
+//! chain of nested arrays -- measurably so in unoptimized (`debug`) builds,
+//! where this extra dispatch is not inlined away. In `release` builds this
+//! asymmetry was not observed at any stack size tested (200 KB-8 MB); it only
+//! shows up in `debug` builds, and only in a roughly 100 KB stack-size
+//! window near the low end of what a real thread stack would normally be.
+//! If your application deserializes deeply-nested, unbounded-depth CBOR from
+//! untrusted input on a thread with a constrained stack, prefer testing
+//! against a `release` (or `opt-level != 0`) build, and consider lowering
+//! the recursion limit for that input via
+//! [`from_reader_with_recursion_limit`](crate::de::from_reader_with_recursion_limit).
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![deny(missing_docs)]
