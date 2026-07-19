@@ -149,6 +149,16 @@ impl<'r, R: Read, P: Parser> Segment<'r, R, P> {
         let full = &mut buffer[..size];
         let next = &mut full[min(size, prev)..];
 
+        // If `next` is empty even though unread input remains, the
+        // caller-supplied buffer is too small to hold more than the bytes
+        // the parser is already carrying over (`prev`). Reading zero bytes
+        // would trivially "succeed" without making any progress, and the
+        // parser would keep returning `Ok(Some(""))` forever. Surface this
+        // as a syntax error instead of looping forever.
+        if next.is_empty() {
+            return Err(Error::Syntax(self.offset));
+        }
+
         // Read additional bytes.
         self.reader.read_exact(next)?;
         self.unread -= next.len();

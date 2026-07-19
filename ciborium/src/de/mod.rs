@@ -803,6 +803,13 @@ where
 /// Deserializes as CBOR from a type with [`impl
 /// ciborium_io::Read`](ciborium_io::Read), using a caller-specific buffer as a
 /// temporary scratch space.
+///
+/// `scratch_buffer` must be at least 4 bytes long. Segmented (chunked)
+/// text strings may carry over up to 3 bytes of an incomplete UTF-8
+/// sequence between chunks, so a buffer of 3 bytes or fewer can never make
+/// forward progress on such input; this function rejects that case
+/// up front with [`Error::Semantic`] rather than risk relying solely on
+/// the deeper, harder-to-audit guard in the segment reader.
 #[inline]
 pub fn from_reader_with_buffer<T: de::DeserializeOwned, R: Read>(
     reader: R,
@@ -811,6 +818,13 @@ pub fn from_reader_with_buffer<T: de::DeserializeOwned, R: Read>(
 where
     R::Error: core::fmt::Debug,
 {
+    if scratch_buffer.len() < 4 {
+        return Err(Error::semantic(
+            None,
+            "scratch buffer must be at least 4 bytes long",
+        ));
+    }
+
     let mut reader = Deserializer {
         decoder: reader.into(),
         scratch: scratch_buffer,
