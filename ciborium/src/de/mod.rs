@@ -581,7 +581,12 @@ where
         _name: &'static str,
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
-        visitor.visit_newtype_struct(self)
+        // A newtype struct consumes no input of its own, so without a
+        // recursion check a self-referential type (e.g. `struct
+        // Wrapper(Option<Box<Wrapper>>)`) can drive unbounded native-stack
+        // recursion by replaying the same buffered header forever. Route
+        // through the same guard used for arrays/maps/enums/tags.
+        self.recurse(|me| visitor.visit_newtype_struct(me))
     }
 
     #[inline]

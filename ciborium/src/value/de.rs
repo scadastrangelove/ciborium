@@ -175,7 +175,24 @@ impl<'de> de::Deserialize<'de> for Value {
     }
 }
 
-struct Deserializer<T>(T);
+/// Default recursion limit for [`Value::deserialized`], matching the
+/// streaming deserializer's default (see `from_reader`).
+const DEFAULT_RECURSION_LIMIT: usize = 256;
+
+/// Consumes one unit of recursion budget, failing once it is exhausted.
+///
+/// Mirrors `ciborium::de::Deserializer::recurse`, but this `Deserializer`
+/// wraps its state by value rather than by `&mut self`, so the remaining
+/// budget is threaded explicitly through each recursive construction instead
+/// of being incremented/decremented around a callback.
+#[inline]
+fn recurse(remaining: usize) -> Result<usize, Error> {
+    remaining
+        .checked_sub(1)
+        .ok_or(Error::RecursionLimitExceeded)
+}
+
+struct Deserializer<T>(T, usize);
 
 impl Deserializer<&Value> {
     fn integer<N>(&self, kind: &'static str) -> Result<N, Error>
@@ -231,13 +248,20 @@ impl<'de> de::Deserializer<'de> for Deserializer<&Value> {
         match self.0 {
             Value::Bytes(x) => visitor.visit_bytes(x),
             Value::Text(x) => visitor.visit_str(x),
-            Value::Array(x) => visitor.visit_seq(Deserializer(x.iter())),
-            Value::Map(x) => visitor.visit_map(Deserializer(x.iter().peekable())),
+            Value::Array(x) => {
+                let recurse = recurse(self.1)?;
+                visitor.visit_seq(Deserializer(x.iter(), recurse))
+            }
+            Value::Map(x) => {
+                let recurse = recurse(self.1)?;
+                visitor.visit_map(Deserializer(x.iter().peekable(), recurse))
+            }
             Value::Bool(x) => visitor.visit_bool(*x),
             Value::Null => visitor.visit_none(),
 
             Value::Tag(t, v) => {
-                let parent: Deserializer<&Value> = Deserializer(v);
+                let recurse = recurse(self.1)?;
+                let parent: Deserializer<&Value> = Deserializer(v, recurse);
                 let access = TagAccess::new(parent, Some(*t));
                 visitor.visit_enum(access)
             }
@@ -367,7 +391,10 @@ impl<'de> de::Deserializer<'de> for Deserializer<&Value> {
 
         match value {
             Value::Bytes(x) => visitor.visit_bytes(x),
-            Value::Array(x) => visitor.visit_seq(Deserializer(x.iter())),
+            Value::Array(x) => {
+                let recurse = recurse(self.1)?;
+                visitor.visit_seq(Deserializer(x.iter(), recurse))
+            }
             _ => Err(de::Error::invalid_type(value.into(), &"bytes")),
         }
     }
@@ -386,7 +413,10 @@ impl<'de> de::Deserializer<'de> for Deserializer<&Value> {
         }
 
         match value {
-            Value::Array(x) => visitor.visit_seq(Deserializer(x.iter())),
+            Value::Array(x) => {
+                let recurse = recurse(self.1)?;
+                visitor.visit_seq(Deserializer(x.iter(), recurse))
+            }
             _ => Err(de::Error::invalid_type(value.into(), &"array")),
         }
     }
@@ -398,7 +428,10 @@ impl<'de> de::Deserializer<'de> for Deserializer<&Value> {
         }
 
         match value {
-            Value::Map(x) => visitor.visit_map(Deserializer(x.iter().peekable())),
+            Value::Map(x) => {
+                let recurse = recurse(self.1)?;
+                visitor.visit_map(Deserializer(x.iter().peekable(), recurse))
+            }
             _ => Err(de::Error::invalid_type(value.into(), &"map")),
         }
     }
@@ -447,7 +480,14 @@ impl<'de> de::Deserializer<'de> for Deserializer<&Value> {
     fn deserialize_option<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         match self.0 {
             Value::Null => visitor.visit_none(),
-            x => visitor.visit_some(Self(x)),
+            // Note: this does not descend into a new `Value`, it just
+            // re-wraps the same reference, so no recursion budget is spent
+            // here. Any type that could recurse through `Option` forever
+            // must do so via a named recursive type, which necessarily
+            // passes through `deserialize_newtype_struct`, `deserialize_seq`,
+            // `deserialize_map`, or `deserialize_enum` below, all of which
+            // are guarded.
+            x => visitor.visit_some(Self(x, self.1)),
         }
     }
 
@@ -474,7 +514,11 @@ impl<'de> de::Deserializer<'de> for Deserializer<&Value> {
         _name: &'static str,
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
-        visitor.visit_newtype_struct(self)
+        // Guard against self-referential newtypes (e.g. `struct
+        // Wrapper(Option<Box<Wrapper>>)`), which would otherwise recurse
+        // through this method without ever descending into a new `Value`.
+        let recurse = recurse(self.1)?;
+        visitor.visit_newtype_struct(Deserializer(self.0, recurse))
     }
 
     #[inline]
@@ -490,15 +534,21 @@ impl<'de> de::Deserializer<'de> for Deserializer<&Value> {
                 v => (None, v),
             };
 
-            let parent: Deserializer<&Value> = Deserializer(val);
+            let recurse = recurse(self.1)?;
+            let parent: Deserializer<&Value> = Deserializer(val, recurse);
             let access = TagAccess::new(parent, tag);
             return visitor.visit_enum(access);
         }
 
+        // This also bounds the otherwise-native-recursive `Value::Tag` peel
+        // below (one stack frame per nested tag layer).
+        let recurse = recurse(self.1)?;
         match self.0 {
-            Value::Tag(.., v) => Deserializer(v.as_ref()).deserialize_enum(name, variants, visitor),
-            Value::Map(x) if x.len() == 1 => visitor.visit_enum(Deserializer(&x[0])),
-            x @ Value::Text(..) => visitor.visit_enum(Deserializer(x)),
+            Value::Tag(.., v) => {
+                Deserializer(v.as_ref(), recurse).deserialize_enum(name, variants, visitor)
+            }
+            Value::Map(x) if x.len() == 1 => visitor.visit_enum(Deserializer(&x[0], recurse)),
+            x @ Value::Text(..) => visitor.visit_enum(Deserializer(x, recurse)),
             _ => Err(de::Error::invalid_type(self.0.into(), &"map")),
         }
     }
@@ -518,7 +568,7 @@ impl<'a, 'de, T: Iterator<Item = &'a Value>> de::SeqAccess<'de> for Deserializer
     ) -> Result<Option<U::Value>, Self::Error> {
         match self.0.next() {
             None => Ok(None),
-            Some(v) => seed.deserialize(Deserializer(v)).map(Some),
+            Some(v) => seed.deserialize(Deserializer(v, self.1)).map(Some),
         }
     }
 }
@@ -535,7 +585,7 @@ impl<'a, 'de, T: Iterator<Item = &'a (Value, Value)>> de::MapAccess<'de>
     ) -> Result<Option<K::Value>, Self::Error> {
         match self.0.peek() {
             None => Ok(None),
-            Some(x) => Ok(Some(seed.deserialize(Deserializer(&x.0))?)),
+            Some(x) => Ok(Some(seed.deserialize(Deserializer(&x.0, self.1))?)),
         }
     }
 
@@ -544,7 +594,7 @@ impl<'a, 'de, T: Iterator<Item = &'a (Value, Value)>> de::MapAccess<'de>
         &mut self,
         seed: V,
     ) -> Result<V::Value, Self::Error> {
-        seed.deserialize(Deserializer(&self.0.next().unwrap().1))
+        seed.deserialize(Deserializer(&self.0.next().unwrap().1, self.1))
     }
 
     #[inline]
@@ -555,8 +605,8 @@ impl<'a, 'de, T: Iterator<Item = &'a (Value, Value)>> de::MapAccess<'de>
     ) -> Result<Option<(K::Value, V::Value)>, Self::Error> {
         match self.0.next() {
             Some((k, v)) => Ok(Some((
-                kseed.deserialize(Deserializer(k))?,
-                vseed.deserialize(Deserializer(v))?,
+                kseed.deserialize(Deserializer(k, self.1))?,
+                vseed.deserialize(Deserializer(v, self.1))?,
             ))),
             None => Ok(None),
         }
@@ -580,8 +630,8 @@ impl<'a, 'de> de::EnumAccess<'de> for Deserializer<&'a (Value, Value)> {
         self,
         seed: V,
     ) -> Result<(V::Value, Self::Variant), Self::Error> {
-        let k = seed.deserialize(Deserializer(&self.0 .0))?;
-        Ok((k, Deserializer(&self.0 .1)))
+        let k = seed.deserialize(Deserializer(&self.0 .0, self.1))?;
+        Ok((k, Deserializer(&self.0 .1, self.1)))
     }
 }
 
@@ -594,8 +644,9 @@ impl<'a, 'de> de::EnumAccess<'de> for Deserializer<&'a Value> {
         self,
         seed: V,
     ) -> Result<(V::Value, Self::Variant), Self::Error> {
+        let recurse = self.1;
         let k = seed.deserialize(self)?;
-        Ok((k, Deserializer(&Value::Null)))
+        Ok((k, Deserializer(&Value::Null, recurse)))
     }
 }
 
@@ -641,7 +692,20 @@ impl Value {
     /// Deserializes the `Value` into an object
     #[inline]
     pub fn deserialized<'de, T: de::Deserialize<'de>>(&self) -> Result<T, Error> {
-        T::deserialize(Deserializer(self))
+        self.deserialized_with_recursion_limit(DEFAULT_RECURSION_LIMIT)
+    }
+
+    /// Deserializes the `Value` into an object, with a specified maximum
+    /// recursion limit. `Value` trees (or target types) nested beyond the
+    /// specified limit will result in [`Error::RecursionLimitExceeded`].
+    ///
+    /// Set a high recursion limit at your own risk (of stack exhaustion)!
+    #[inline]
+    pub fn deserialized_with_recursion_limit<'de, T: de::Deserialize<'de>>(
+        &self,
+        recursion_limit: usize,
+    ) -> Result<T, Error> {
+        T::deserialize(Deserializer(self, recursion_limit))
     }
 }
 

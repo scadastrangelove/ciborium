@@ -7,6 +7,11 @@ use alloc::string::{String, ToString};
 pub enum Error {
     /// A custom error string produced by serde
     Custom(String),
+
+    /// The input caused serde to recurse too much
+    ///
+    /// This error prevents a stack overflow.
+    RecursionLimitExceeded,
 }
 
 impl core::fmt::Display for Error {
